@@ -1,0 +1,1184 @@
+<file path="apps/orders/services/batches.py">
+"""Batch lifecycle — start cooking, mark ready, mark dispatched.
+
+A batch groups campus_batch orders for one (zone, meal_window, cutoff_date).
+Starting the batch is the moment coins actually leave the reservation:
+all orders in the batch get their reservations captured atomically.
+
+If a placed order's reservation is expired or missing at start time,
+that individual order is cancelled — the customer's coins were already
+released, and we don't want to cook food we can't charge for.
+"""
+from __future__ import annotations
+
+from django.db import transaction
+from django.utils import timezone
+
+from apps.chopsmart.models import (
+    CoinReservation,
+    Ingredient,
+    MenuItem,
+    RecipeLine,
+    Batch,
+)
+from apps.chopsmart.services.coins import capture, void
+from apps.chopsmart.services.exceptions import CoinsError, ReservationError
+from apps.core.enums import (
+    BatchState,
+    CoinKind,
+    OrderState,
+    ReservationState,
+)
+from apps.orders.models import Order
+
+from .exceptions import BatchEmpty, BatchStateError
+
+
+# ---------------------------------------------------------------------------
+# Aggregate
+# ---------------------------------------------------------------------------
+
+
+def compute_aggregate(batch: Batch) -> dict:
+    """What to cook for this batch.
+
+    Includes orders in placed/preparing/ready/dispatched states
+    (i.e. everything committed to this batch, excluding cancellations).
+
+    Returns:
+        {
+            "batch_id": int,
+            "state": str,
+            "order_count": int,
+            "bases": [{"menu_item_id", "name", "portion_unit", "total_quantity"}],
+            "addons": [{"menu_item_id", "name", "total_quantity"}],
+            "ingredients": [{"ingredient_id", "name", "base_unit", "total_quantity"}],
+        }
+    """
+    included_states = [
+        OrderState.PLACED,
+        OrderState.PREPARING,
+        OrderState.READY,
+        OrderState.DISPATCHED,
+    ]
+    orders_qs = (
+        Order.objects
+        .filter(batch=batch, state__in=included_states)
+        .prefetch_related(
+            "lines__addons",
+            "lines__menu_item__recipe__lines__ingredient",
+            "lines__addons__addon_item__recipe__lines__ingredient",
+        )
+    )
+
+    bases: dict[int, dict] = {}
+    addons: dict[int, dict] = {}
+    ingredient_totals: dict[int, int] = {}
+    ingredient_meta: dict[int, Ingredient] = {}
+
+    order_count = 0
+    for order in orders_qs:
+        order_count += 1
+        for line in order.lines.all():
+            key = line.menu_item_id
+            if key not in bases:
+                bases[key] = {
+                    "menu_item_id": key,
+                    "name": line.menu_item_name_snapshot,
+                    "portion_unit": line.portion_unit_snapshot,
+                    "total_quantity": 0,
+                }
+            bases[key]["total_quantity"] += line.quantity
+
+            # Base ingredient consumption from recipe (if defined)
+            menu_item = line.menu_item
+            if hasattr(menu_item, "recipe"):
+                for rl in menu_item.recipe.lines.all():
+                    ing_id = rl.ingredient_id
+                    qty = rl.qty_per_portion * line.quantity
+                    ingredient_totals[ing_id] = ingredient_totals.get(ing_id, 0) + qty
+                    ingredient_meta[ing_id] = rl.ingredient
+
+            # Addons on this line
+            for addon in line.addons.all():
+                akey = addon.addon_item_id
+                if akey not in addons:
+                    addons[akey] = {
+                        "menu_item_id": akey,
+                        "name": addon.addon_name_snapshot,
+                        "total_quantity": 0,
+                    }
+                addons[akey]["total_quantity"] += addon.quantity
+
+                # Addon ingredient consumption from recipe (if defined)
+                addon_menu_item = addon.addon_item
+                if hasattr(addon_menu_item, "recipe"):
+                    for rl in addon_menu_item.recipe.lines.all():
+                        ing_id = rl.ingredient_id
+                        qty = rl.qty_per_portion * addon.quantity
+                        ingredient_totals[ing_id] = ingredient_totals.get(ing_id, 0) + qty
+                        ingredient_meta[ing_id] = rl.ingredient
+
+    return {
+        "batch_id": batch.pk,
+        "state": batch.state,
+        "order_count": order_count,
+        "bases": sorted(bases.values(), key=lambda x: x["name"]),
+        "addons": sorted(addons.values(), key=lambda x: x["name"]),
+        "ingredients": sorted(
+            [
+                {
+                    "ingredient_id": ing_id,
+                    "name": ingredient_meta[ing_id].name,
+                    "base_unit": ingredient_meta[ing_id].base_unit,
+                    "total_quantity": qty,
+                }
+                for ing_id, qty in ingredient_totals.items()
+            ],
+            key=lambda x: x["name"],
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# State transitions
+# ---------------------------------------------------------------------------
+
+
+def _find_active_reservation(order: Order) -> CoinReservation | None:
+    """Locate the reservation created at placement for this order.
+
+    Convention (set in place_order.py): ref = f"order:{idempotency_key}".
+    Returns None if the reservation has expired/been voided.
+    """
+    return CoinReservation.objects.select_for_update().filter(
+        wallet__user_id=order.customer_id,
+        ref=f"order:{order.idempotency_key}",
+        state=ReservationState.ACTIVE,
+    ).first()
+
+
+def start_batch(batch: Batch) -> Batch:
+    """Transition PENDING → COOKING. Captures coins for all placed orders.
+
+    Per-order failure mode: if an order's reservation expired between
+    placement and start, the order is cancelled and its reservation voided
+    (coins released immediately). If NO orders could be captured, the
+    cancellations are committed and ``BatchEmpty`` is raised afterward —
+    raising inside the atomic would roll back the cancellations.
+    """
+    all_failed = False
+    failure_cancelled_count = 0
+
+    with transaction.atomic():
+        locked = Batch.objects.select_for_update().get(pk=batch.pk)
+        if locked.state != BatchState.PENDING:
+            raise BatchStateError(
+                f"batch is in state '{locked.state}', expected 'pending'"
+            )
+
+        now = timezone.now()
+        orders_started = 0
+        orders_cancelled = 0
+
+        placed_orders = list(
+            locked.orders.select_for_update().filter(state=OrderState.PLACED)
+        )
+
+        for order in placed_orders:
+            reservation = _find_active_reservation(order)
+            if reservation is None:
+                order.state = OrderState.CANCELLED
+                order.cancelled_at = now
+                order.cancellation_reason = "reservation missing or already released"
+                order.save(
+                    update_fields=["state", "cancelled_at", "cancellation_reason"]
+                )
+                orders_cancelled += 1
+                continue
+
+            if reservation.expires_at <= now:
+                # Release coins now — don't wait for the sweep job.
+                try:
+                    void(reservation)
+                except (ReservationError, CoinsError):
+                    pass
+                order.state = OrderState.CANCELLED
+                order.cancelled_at = now
+                order.cancellation_reason = "reservation expired before cooking"
+                order.save(
+                    update_fields=["state", "cancelled_at", "cancellation_reason"]
+                )
+                orders_cancelled += 1
+                continue
+
+            try:
+                capture(reservation)
+            except CoinsError:
+                order.state = OrderState.CANCELLED
+                order.cancelled_at = now
+                order.cancellation_reason = "insufficient coins at capture"
+                order.save(
+                    update_fields=["state", "cancelled_at", "cancellation_reason"]
+                )
+                orders_cancelled += 1
+                continue
+
+            order.state = OrderState.PREPARING
+            order.started_at = now
+            order.save(update_fields=["state", "started_at"])
+            orders_started += 1
+
+            from apps.core.enums import NotificationKind
+            from apps.notifications.services.notifications import notify_async
+
+            _customer = order.customer
+            _pid = str(order.public_id)
+            _link = f"/orders/{_pid}"
+            transaction.on_commit(
+                lambda c=_customer, p=_pid, l=_link: notify_async(
+                    c,
+                    NotificationKind.ORDER_PREPARING,
+                    context={"order_public_id": p},
+                    link=l,
+                )
+            )
+
+        if orders_started == 0:
+            # Set flag — cancellations must commit, so don't raise here.
+            all_failed = True
+            failure_cancelled_count = orders_cancelled
+        else:
+            locked.state = BatchState.COOKING
+            locked.started_at = now
+            locked.save(update_fields=["state", "started_at"])
+
+    if all_failed:
+        raise BatchEmpty(
+            f"no capturable orders in batch "
+            f"({failure_cancelled_count} cancelled due to expired or missing reservations)"
+        )
+
+    locked.refresh_from_db()
+    return locked
+
+def mark_batch_ready(batch: Batch) -> Batch:
+    """Transition COOKING → READY. Moves all preparing orders to ready."""
+    with transaction.atomic():
+        locked = Batch.objects.select_for_update().get(pk=batch.pk)
+        if locked.state != BatchState.COOKING:
+            raise BatchStateError(
+                f"batch is in state '{locked.state}', expected 'cooking'"
+            )
+        now = timezone.now()
+
+        orders_to_update = list(
+            locked.orders.select_related("customer").filter(
+                state=OrderState.PREPARING
+            )
+        )
+        locked.orders.filter(state=OrderState.PREPARING).update(
+            state=OrderState.READY, ready_at=now
+        )
+
+        locked.state = BatchState.READY
+        locked.ready_at = now
+        locked.save(update_fields=["state", "ready_at"])
+
+        from apps.core.enums import NotificationKind
+        from apps.notifications.services.notifications import notify_async
+
+        for order in orders_to_update:
+            _customer = order.customer
+            _pid = str(order.public_id)
+            _link = f"/orders/{_pid}"
+            transaction.on_commit(
+                lambda c=_customer, p=_pid, l=_link: notify_async(
+                    c,
+                    NotificationKind.ORDER_READY,
+                    context={"order_public_id": p},
+                    link=l,
+                )
+            )
+
+        return locked
+
+
+def mark_batch_dispatched(batch: Batch) -> Batch:
+    """Transition READY → DISPATCHED. Moves all ready orders to dispatched."""
+    with transaction.atomic():
+        locked = Batch.objects.select_for_update().get(pk=batch.pk)
+        if locked.state != BatchState.READY:
+            raise BatchStateError(
+                f"batch is in state '{locked.state}', expected 'ready'"
+            )
+        now = timezone.now()
+
+        orders_to_update = list(
+            locked.orders.select_related("customer").filter(
+                state=OrderState.READY
+            )
+        )
+        locked.orders.filter(state=OrderState.READY).update(
+            state=OrderState.DISPATCHED, dispatched_at=now
+        )
+
+        locked.state = BatchState.DISPATCHED
+        locked.dispatched_at = now
+        locked.save(update_fields=["state", "dispatched_at"])
+
+        from apps.core.enums import NotificationKind
+        from apps.notifications.services.notifications import notify_async
+
+        for order in orders_to_update:
+            _customer = order.customer
+            _pid = str(order.public_id)
+            _link = f"/orders/{_pid}"
+            transaction.on_commit(
+                lambda c=_customer, p=_pid, l=_link: notify_async(
+                    c,
+                    NotificationKind.ORDER_DISPATCHED,
+                    context={"order_public_id": p},
+                    link=l,
+                )
+            )
+
+        return locked
+
+
+# ---------------------------------------------------------------------------
+# Per-order start (for non-batch orders)
+# ---------------------------------------------------------------------------
+
+
+def start_order(order: Order) -> Order:
+    """Transition a single non-batch order PLACED → PREPARING.
+
+    Used for self_pickup and in_house_rider orders that aren't batched.
+    Captures the reservation atomically.
+
+    Expired reservation → voided and ``BatchEmpty`` raised AFTER the
+    atomic commits, so the void persists.
+    """
+    expired_reservation = None
+
+    with transaction.atomic():
+        locked = Order.objects.select_for_update().get(pk=order.pk)
+        if locked.state != OrderState.PLACED:
+            raise BatchStateError(
+                f"order is in state '{locked.state}', expected 'placed'"
+            )
+        if locked.batch_id is not None:
+            raise BatchStateError(
+                "order belongs to a batch — start the batch instead"
+            )
+
+        reservation = _find_active_reservation(locked)
+        if reservation is None:
+            raise BatchEmpty(
+                "reservation missing or already released; order cannot be started"
+            )
+
+        if reservation.expires_at <= timezone.now():
+            # Defer void to post-atomic so it commits
+            expired_reservation = reservation
+        else:
+            try:
+                capture(reservation)
+            except CoinsError as exc:
+                raise BatchEmpty(f"capture failed: {exc}") from exc
+
+            now = timezone.now()
+            locked.state = OrderState.PREPARING
+            locked.started_at = now
+            locked.save(update_fields=["state", "started_at"])
+            
+            from apps.core.enums import NotificationKind
+            from apps.notifications.services.notifications import notify_async
+
+            _customer = locked.customer
+            _pid = str(locked.public_id)
+            _link = f"/orders/{_pid}"
+            transaction.on_commit(
+                lambda c=_customer, p=_pid, l=_link: notify_async(
+                    c,
+                    NotificationKind.ORDER_PREPARING,
+                    context={"order_public_id": p},
+                    link=l,
+                )
+            )
+
+    if expired_reservation is not None:
+        try:
+            void(expired_reservation)
+        except (ReservationError, CoinsError):
+            pass
+        raise BatchEmpty(
+            "reservation expired before kitchen start; order must be cancelled"
+        )
+
+    return locked
+</file>
+
+<file path="apps/orders/services/finance.py">
+"""Manager/owner finance dashboard queries.
+
+Every figure computed from the ledger (CoinLot, CoinTransaction, Order).
+No cached values — the ledger is the source of truth.
+"""
+from __future__ import annotations
+
+from datetime import date as DateType
+from datetime import datetime, time, timedelta
+
+from django.db.models import Sum
+from django.utils import timezone
+
+from apps.chopsmart.models import (
+    Batch,
+    CoinLot,
+    CoinTransaction,
+    CoinWallet,
+)
+from apps.core.enums import (
+    BatchState,
+    CoinKind,
+    CoinSourceKind,
+    CoinTransactionKind,
+    OrderState,
+)
+from apps.orders.models import Order
+
+_BONUS_SOURCES = [
+    CoinSourceKind.PROMO_BONUS,
+    CoinSourceKind.REVIEW_BONUS,
+    CoinSourceKind.REFERRAL_BONUS,
+]
+
+_PENDING_STATES = [
+    OrderState.PLACED,
+    OrderState.PREPARING,
+    OrderState.READY,
+    OrderState.DISPATCHED,
+]
+
+_ACTIVE_BATCH_STATES = [
+    BatchState.PENDING,
+    BatchState.COOKING,
+    BatchState.READY,
+    BatchState.DISPATCHED,
+]
+
+
+def _sum_or_zero(qs, field: str) -> int:
+    result = qs.aggregate(t=Sum(field))["t"]
+    return result or 0
+
+
+def get_today_summary(now=None) -> dict:
+    """Compute today's summary for the manager dashboard.
+
+    All money fields are integer kobo. All timestamps use Lagos local day.
+    """
+    now = now or timezone.now()
+    today_start = timezone.localtime(now).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    seven_days_out = now + timedelta(days=7)
+
+    # --- Orders ---
+    orders_placed_qs = Order.objects.filter(created_at__gte=today_start)
+    orders_placed_count = orders_placed_qs.count()
+    orders_placed_total = _sum_or_zero(orders_placed_qs, "total_kobo")
+
+    orders_delivered_qs = Order.objects.filter(
+        state=OrderState.DELIVERED, delivered_at__gte=today_start
+    )
+    orders_delivered_count = orders_delivered_qs.count()
+    orders_delivered_total = _sum_or_zero(orders_delivered_qs, "total_kobo")
+
+    # --- Cash flow today ---
+    topups_today = _sum_or_zero(
+        CoinLot.objects.filter(
+            source_kind=CoinSourceKind.TOPUP, granted_at__gte=today_start
+        ),
+        "granted_kobo",
+    )
+    withdrawals_today_raw = _sum_or_zero(
+        CoinTransaction.objects.filter(
+            kind=CoinTransactionKind.WITHDRAWAL, created_at__gte=today_start
+        ),
+        "delta_kobo",
+    )
+    withdrawals_today = -withdrawals_today_raw  # deltas are negative
+    bonus_granted_today = _sum_or_zero(
+        CoinLot.objects.filter(
+            source_kind__in=_BONUS_SOURCES, granted_at__gte=today_start
+        ),
+        "granted_kobo",
+    )
+
+    # --- Outstanding liability ---
+    balances = CoinWallet.objects.aggregate(
+        cash=Sum("cash_balance_kobo"),
+        bonus=Sum("bonus_balance_kobo"),
+        meal_plan=Sum("meal_plan_balance_kobo"),
+        reserved=Sum("reserved_kobo"),
+    )
+    cash_outstanding = balances["cash"] or 0
+    bonus_outstanding = balances["bonus"] or 0
+    meal_plan_outstanding = balances["meal_plan"] or 0
+    reserved = balances["reserved"] or 0
+    total_outstanding = cash_outstanding + bonus_outstanding + meal_plan_outstanding
+
+    # --- Expiring bonus ---
+    bonus_expiring_7d = _sum_or_zero(
+        CoinLot.objects.filter(
+            kind=CoinKind.BONUS,
+            remaining_kobo__gt=0,
+            expires_at__gt=now,
+            expires_at__lte=seven_days_out,
+        ),
+        "remaining_kobo",
+    )
+
+    # --- Operational ---
+    active_batches_count = Batch.objects.filter(
+        state__in=_ACTIVE_BATCH_STATES
+    ).count()
+    pending_orders_count = Order.objects.filter(
+        state__in=_PENDING_STATES
+    ).count()
+
+    return {
+        "orders_placed_today_count": orders_placed_count,
+        "orders_placed_today_total_kobo": orders_placed_total,
+        "orders_delivered_today_count": orders_delivered_count,
+        "orders_delivered_today_total_kobo": orders_delivered_total,
+        "topups_today_kobo": topups_today,
+        "withdrawals_today_kobo": withdrawals_today,
+        "bonus_granted_today_kobo": bonus_granted_today,
+        "coins_cash_outstanding_kobo": cash_outstanding,
+        "coins_bonus_outstanding_kobo": bonus_outstanding,
+        "coins_meal_plan_outstanding_kobo": meal_plan_outstanding,
+        "coins_reserved_kobo": reserved,
+        "coins_total_outstanding_kobo": total_outstanding,
+        "bonus_expiring_7d_kobo": bonus_expiring_7d,
+        "active_batches_count": active_batches_count,
+        "pending_orders_count": pending_orders_count,
+    }
+    
+def get_ledger_page(
+    *,
+    from_date: DateType,
+    to_date: DateType,
+    kind: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict:
+    """Owner-only raw ledger page.
+
+    Dates are interpreted as Lagos-local. ``from_date`` inclusive,
+    ``to_date`` inclusive. Timestamps in the response are ISO 8601 UTC.
+    """
+    tz = timezone.get_current_timezone()
+    start = timezone.make_aware(datetime.combine(from_date, time.min), tz)
+    end = timezone.make_aware(
+        datetime.combine(to_date + timedelta(days=1), time.min), tz
+    )
+
+    qs = CoinTransaction.objects.filter(
+        created_at__gte=start, created_at__lt=end
+    )
+    if kind is not None:
+        qs = qs.filter(kind=kind)
+
+    total = qs.count()
+    rows = qs.order_by("-created_at")[offset : offset + limit]
+
+    return {
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "items": [
+            {
+                "id": tx.pk,
+                "created_at": tx.created_at.isoformat(),
+                "wallet_id": tx.wallet_id,
+                "lot_id": tx.lot_id,
+                "kind": tx.kind,
+                "delta_kobo": tx.delta_kobo,
+                "wallet_balance_after_kobo": tx.wallet_balance_after_kobo,
+                "ref_type": tx.ref_type,
+                "ref_id": tx.ref_id,
+                "notes": tx.notes,
+            }
+            for tx in rows
+        ],
+    }
+</file>
+
+<file path="apps/orders/api/kitchen.py">
+"""Kitchen-facing endpoints: batches, single-order start, finance.
+
+Auth required. Role-gated: kitchen, manager, owner for kitchen ops;
+manager/owner only for finance.
+
+No `from __future__ import annotations` — required to avoid the
+functools.wraps + Ninja annotation bug (see diagnostics.py fix).
+"""
+from datetime import date as DateType
+from uuid import UUID
+
+from django.utils import timezone
+from ninja import Router, Schema
+from ninja.errors import HttpError
+
+from apps.chopsmart.models import Batch, MenuItemAvailability
+from apps.chopsmart.services.availability import compute_availability_suggestions
+from apps.chopsmart.services.inventory import list_ingredients_with_status
+from apps.core.enums import BatchState, MealWindow, MenuAvailabilityState
+from apps.orders.models import Order
+from apps.orders.services.batches import (
+    compute_aggregate,
+    mark_batch_dispatched,
+    mark_batch_ready,
+    start_batch,
+    start_order,
+)
+from apps.orders.services.exceptions import (
+    BatchEmpty,
+    BatchStateError,
+    OrderError,
+)
+from apps.orders.services.finance import get_ledger_page, get_today_summary
+from apps.users.auth import RoleBearer
+
+kitchen_router = Router(tags=["kitchen"])
+
+_KITCHEN_ROLES = ("kitchen", "manager", "owner")
+_MANAGER_ROLES = ("manager", "owner")
+
+_KITCHEN = RoleBearer(*_KITCHEN_ROLES)
+_MANAGER = RoleBearer(*_MANAGER_ROLES)
+_OWNER = RoleBearer("owner")
+
+
+# --- Schemas ---
+
+
+class BatchOut(Schema):
+    id: int
+    zone_id: int
+    zone_name: str
+    meal_window: str
+    cutoff_date: str
+    state: str
+    order_count: int
+    started_at: str | None
+    ready_at: str | None
+    dispatched_at: str | None
+
+
+class BaseAggregateOut(Schema):
+    menu_item_id: int
+    name: str
+    portion_unit: str
+    total_quantity: int
+
+
+class AddonAggregateOut(Schema):
+    menu_item_id: int
+    name: str
+    total_quantity: int
+
+
+class IngredientAggregateOut(Schema):
+    ingredient_id: int
+    name: str
+    base_unit: str
+    total_quantity: int
+
+
+class AggregateOut(Schema):
+    batch_id: int
+    state: str
+    order_count: int
+    bases: list[BaseAggregateOut]
+    addons: list[AddonAggregateOut]
+    ingredients: list[IngredientAggregateOut]
+
+
+class OrderKitchenOut(Schema):
+    public_id: str
+    state: str
+    meal_window: str
+    delivery_method: str
+    total_kobo: int
+    started_at: str | None
+
+
+class TodaySummaryOut(Schema):
+    orders_placed_today_count: int
+    orders_placed_today_total_kobo: int
+    orders_delivered_today_count: int
+    orders_delivered_today_total_kobo: int
+    topups_today_kobo: int
+    withdrawals_today_kobo: int
+    bonus_granted_today_kobo: int
+    coins_cash_outstanding_kobo: int
+    coins_bonus_outstanding_kobo: int
+    coins_meal_plan_outstanding_kobo: int
+    coins_reserved_kobo: int
+    coins_total_outstanding_kobo: int
+    bonus_expiring_7d_kobo: int
+    active_batches_count: int
+    pending_orders_count: int
+
+
+# --- Helpers ---
+
+
+def _batch_to_out(batch: Batch) -> BatchOut:
+    return BatchOut(
+        id=batch.pk,
+        zone_id=batch.zone_id,
+        zone_name=batch.zone.name,
+        meal_window=batch.meal_window,
+        cutoff_date=batch.cutoff_date.isoformat(),
+        state=batch.state,
+        order_count=batch.orders.count(),
+        started_at=batch.started_at.isoformat() if batch.started_at else None,
+        ready_at=batch.ready_at.isoformat() if batch.ready_at else None,
+        dispatched_at=(
+            batch.dispatched_at.isoformat() if batch.dispatched_at else None
+        ),
+    )
+
+
+def _order_kitchen_out(order: Order) -> OrderKitchenOut:
+    return OrderKitchenOut(
+        public_id=str(order.public_id),
+        state=order.state,
+        meal_window=order.meal_window,
+        delivery_method=order.delivery_method,
+        total_kobo=order.total_kobo,
+        started_at=order.started_at.isoformat() if order.started_at else None,
+    )
+
+
+def _get_batch(batch_id: int) -> Batch:
+    batch = (
+        Batch.objects
+        .select_related("zone")
+        .filter(pk=batch_id)
+        .first()
+    )
+    if batch is None:
+        raise HttpError(404, "batch not found")
+    return batch
+
+
+# --- Batch endpoints ---
+
+
+@kitchen_router.get("/batches", auth=_KITCHEN, response=list[BatchOut])
+def list_batches(
+    request,
+    state: str | None = None,
+    meal_window: str | None = None,
+):
+    """List batches, optionally filtered."""
+    qs = Batch.objects.select_related("zone").order_by(
+        "-cutoff_date", "meal_window"
+    )
+    if state is not None:
+        if state not in BatchState.values:
+            raise HttpError(400, f"invalid state '{state}'")
+        qs = qs.filter(state=state)
+    if meal_window is not None:
+        if meal_window not in MealWindow.values:
+            raise HttpError(400, f"invalid meal_window '{meal_window}'")
+        qs = qs.filter(meal_window=meal_window)
+    return [_batch_to_out(b) for b in qs]
+
+
+@kitchen_router.get("/batches/{batch_id}", auth=_KITCHEN, response=BatchOut)
+def get_batch(request, batch_id: int):
+    return _batch_to_out(_get_batch(batch_id))
+
+
+@kitchen_router.get(
+    "/batches/{batch_id}/aggregate", auth=_KITCHEN, response=AggregateOut
+)
+def get_batch_aggregate(request, batch_id: int):
+    batch = _get_batch(batch_id)
+    agg = compute_aggregate(batch)
+    return AggregateOut(
+        batch_id=agg["batch_id"],
+        state=agg["state"],
+        order_count=agg["order_count"],
+        bases=[BaseAggregateOut(**b) for b in agg["bases"]],
+        addons=[AddonAggregateOut(**a) for a in agg["addons"]],
+        ingredients=[IngredientAggregateOut(**i) for i in agg["ingredients"]],
+    )
+
+
+@kitchen_router.post(
+    "/batches/{batch_id}/started", auth=_KITCHEN, response=BatchOut
+)
+def post_batch_started(request, batch_id: int):
+    """Transition batch to cooking. Captures coins for all placed orders."""
+    batch = _get_batch(batch_id)
+    try:
+        started = start_batch(batch)
+    except (BatchStateError, BatchEmpty, OrderError) as exc:
+        raise HttpError(400, str(exc)) from exc
+    return _batch_to_out(started)
+
+
+@kitchen_router.post(
+    "/batches/{batch_id}/ready", auth=_KITCHEN, response=BatchOut
+)
+def post_batch_ready(request, batch_id: int):
+    batch = _get_batch(batch_id)
+    try:
+        updated = mark_batch_ready(batch)
+    except (BatchStateError, OrderError) as exc:
+        raise HttpError(400, str(exc)) from exc
+    return _batch_to_out(updated)
+
+
+@kitchen_router.post(
+    "/batches/{batch_id}/dispatched", auth=_KITCHEN, response=BatchOut
+)
+def post_batch_dispatched(request, batch_id: int):
+    batch = _get_batch(batch_id)
+    try:
+        updated = mark_batch_dispatched(batch)
+    except (BatchStateError, OrderError) as exc:
+        raise HttpError(400, str(exc)) from exc
+    return _batch_to_out(updated)
+
+
+# --- Per-order kitchen endpoint (non-batch) ---
+
+
+@kitchen_router.post(
+    "/orders/{public_id}/start",
+    auth=_KITCHEN,
+    response=OrderKitchenOut,
+)
+def post_order_start(request, public_id: str):
+    """Start a single non-batch order. Captures coins atomically."""
+    try:
+        uuid_val = UUID(public_id)
+    except (ValueError, TypeError):
+        raise HttpError(404, "order not found") from None
+
+    order = Order.objects.filter(public_id=uuid_val).first()
+    if order is None:
+        raise HttpError(404, "order not found")
+
+    try:
+        started = start_order(order)
+    except (BatchStateError, BatchEmpty, OrderError) as exc:
+        raise HttpError(400, str(exc)) from exc
+
+    return _order_kitchen_out(started)
+
+
+# --- Finance ---
+
+
+@kitchen_router.get(
+    "/finance/today",
+    auth=_MANAGER,
+    response=TodaySummaryOut,
+)
+def get_finance_today(request):
+    """Manager/owner only. Today's revenue, cash flow, liability, activity."""
+    return TodaySummaryOut(**get_today_summary())
+
+# =========================================================================
+# Stage 5F: kitchen order list
+# =========================================================================
+
+
+class KitchenOrderOut(Schema):
+    public_id: str
+    state: str
+    meal_window: str
+    delivery_method: str
+    total_kobo: int
+    customer_phone: str
+    customer_name: str
+    address_label: str
+    address_kind: str
+    placed_at: str | None
+    started_at: str | None
+    line_count: int
+
+
+class KitchenOrderListOut(Schema):
+    items: list[KitchenOrderOut]
+    total: int
+    limit: int
+    offset: int
+
+
+@kitchen_router.get(
+    "/orders", auth=_KITCHEN, response=KitchenOrderListOut
+)
+def list_kitchen_orders(
+    request,
+    state: str | None = None,
+    meal_window: str | None = None,
+    date: DateType | None = None,
+    limit: int = 50,
+    offset: int = 0,
+):
+    """Kitchen view of orders with customer contact info for delivery."""
+    if limit < 1 or limit > 200:
+        raise HttpError(400, "limit must be between 1 and 200")
+    if offset < 0:
+        raise HttpError(400, "offset must be >= 0")
+
+    qs = (
+        Order.objects
+        .select_related("customer", "address")
+        .prefetch_related("lines")
+        .order_by("-created_at")
+    )
+    if state is not None:
+        # allow any OrderState value but no invalid
+        from apps.core.enums import OrderState
+        if state not in OrderState.values:
+            raise HttpError(400, f"invalid state '{state}'")
+        qs = qs.filter(state=state)
+    if meal_window is not None:
+        if meal_window not in MealWindow.values:
+            raise HttpError(400, f"invalid meal_window '{meal_window}'")
+        qs = qs.filter(meal_window=meal_window)
+    if date is not None:
+        tz = timezone.get_current_timezone()
+        start = timezone.make_aware(
+            timezone.datetime.combine(date, timezone.datetime.min.time()), tz
+        )
+        from datetime import timedelta
+        end = start + timedelta(days=1)
+        qs = qs.filter(created_at__gte=start, created_at__lt=end)
+
+    total = qs.count()
+    page = list(qs[offset : offset + limit])
+
+    return KitchenOrderListOut(
+        items=[
+            KitchenOrderOut(
+                public_id=str(o.public_id),
+                state=o.state,
+                meal_window=o.meal_window,
+                delivery_method=o.delivery_method,
+                total_kobo=o.total_kobo,
+                customer_phone=o.customer.phone_number,
+                customer_name=o.customer.full_name or "",
+                address_label=o.address.label,
+                address_kind=o.address.kind,
+                placed_at=o.placed_at.isoformat() if o.placed_at else None,
+                started_at=o.started_at.isoformat() if o.started_at else None,
+                line_count=o.lines.count(),
+            )
+            for o in page
+        ],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+# =========================================================================
+# Stage 5F: availability
+# =========================================================================
+
+
+class AvailabilitySuggestionOut(Schema):
+    menu_item_id: int
+    name: str
+    current_state: str
+    suggested_state: str
+    can_infer: bool
+    max_portions: int | None
+
+
+class AvailabilityListOut(Schema):
+    date: str
+    meal_window: str
+    items: list[AvailabilitySuggestionOut]
+
+
+class AvailabilityItemIn(Schema):
+    menu_item_id: int
+    state: str
+    note: str = ""
+
+
+class AvailabilitySetIn(Schema):
+    date: DateType
+    meal_window: str
+    items: list[AvailabilityItemIn]
+
+
+class AvailabilitySetOut(Schema):
+    date: str
+    meal_window: str
+    updated: int
+
+
+@kitchen_router.get(
+    "/availability", auth=_KITCHEN, response=AvailabilityListOut
+)
+def get_kitchen_availability(
+    request,
+    date: DateType | None = None,
+    meal_window: str = "lunch",
+):
+    """Chef view: current states + stock inference suggestions."""
+    if meal_window not in MealWindow.values:
+        raise HttpError(400, f"invalid meal_window '{meal_window}'")
+    target_date = date or timezone.localdate()
+    suggestions = compute_availability_suggestions(target_date, meal_window)
+    return AvailabilityListOut(
+        date=target_date.isoformat(),
+        meal_window=meal_window,
+        items=[AvailabilitySuggestionOut(**s) for s in suggestions],
+    )
+
+
+@kitchen_router.put(
+    "/availability", auth=_KITCHEN, response=AvailabilitySetOut
+)
+def set_kitchen_availability(request, payload: AvailabilitySetIn):
+    """Chef confirms / overrides availability for a date + window.
+
+    Upserts MenuItemAvailability rows. Writes are recorded with ``set_by``
+    and ``inferred_from_stock=False`` (chef action is authoritative).
+    """
+    if payload.meal_window not in MealWindow.values:
+        raise HttpError(400, f"invalid meal_window '{payload.meal_window}'")
+    if not payload.items:
+        raise HttpError(400, "items list is empty")
+
+    for item_in in payload.items:
+        if item_in.state not in MenuAvailabilityState.values:
+            raise HttpError(
+                400, f"invalid state '{item_in.state}' for item {item_in.menu_item_id}"
+            )
+
+    updated = 0
+    for item_in in payload.items:
+        MenuItemAvailability.objects.update_or_create(
+            menu_item_id=item_in.menu_item_id,
+            date=payload.date,
+            meal_window=payload.meal_window,
+            defaults={
+                "state": item_in.state,
+                "set_by": request.auth,
+                "inferred_from_stock": False,
+                "note": item_in.note,
+            },
+        )
+        updated += 1
+
+    return AvailabilitySetOut(
+        date=payload.date.isoformat(),
+        meal_window=payload.meal_window,
+        updated=updated,
+    )
+
+
+# =========================================================================
+# Stage 5F: ingredients
+# =========================================================================
+
+
+class IngredientOut(Schema):
+    id: int
+    name: str
+    base_unit: str
+    current_stock_qty: int
+    par_level_qty: int
+    unit_cost_kobo: int
+    is_low: bool
+
+
+@kitchen_router.get(
+    "/ingredients", auth=_KITCHEN, response=list[IngredientOut]
+)
+def get_kitchen_ingredients(request, low_stock_only: bool = False):
+    rows = list_ingredients_with_status(low_stock_only=low_stock_only)
+    return [IngredientOut(**r) for r in rows]
+
+
+# =========================================================================
+# Stage 5F: finance ledger (owner only)
+# =========================================================================
+
+
+class LedgerRowOut(Schema):
+    id: int
+    created_at: str
+    wallet_id: int
+    lot_id: int
+    kind: str
+    delta_kobo: int
+    wallet_balance_after_kobo: int
+    ref_type: str
+    ref_id: str
+    notes: str
+
+
+class LedgerOut(Schema):
+    items: list[LedgerRowOut]
+    total: int
+    limit: int
+    offset: int
+
+
+@kitchen_router.get(
+    "/finance/ledger", auth=_OWNER, response=LedgerOut
+)
+def get_finance_ledger(
+    request,
+    from_date: DateType | None = None,
+    to_date: DateType | None = None,
+    kind: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+):
+    """Raw coin ledger, owner only. Defaults to last 7 days."""
+    if limit < 1 or limit > 500:
+        raise HttpError(400, "limit must be between 1 and 500")
+    if offset < 0:
+        raise HttpError(400, "offset must be >= 0")
+
+    today = timezone.localdate()
+    from_date = from_date or (today - timezone.timedelta(days=6))
+    to_date = to_date or today
+    if from_date > to_date:
+        raise HttpError(400, "from_date must be <= to_date")
+
+    page = get_ledger_page(
+        from_date=from_date,
+        to_date=to_date,
+        kind=kind,
+        limit=limit,
+        offset=offset,
+    )
+    return LedgerOut(
+        items=[LedgerRowOut(**r) for r in page["items"]],
+        total=page["total"],
+        limit=page["limit"],
+        offset=page["offset"],
+    )
+</file>
+

@@ -1,0 +1,86 @@
+# MarriGold — auto-HTTPS reverse proxy
+# Domain: api.marrigold.com.ng
+# TLS: automatic via Let's Encrypt
+# Backend: systemd-managed gunicorn on unix socket
+
+{
+    email admin@marrigold.com.ng
+    # Production hardening
+    servers {
+        protocol {
+            experimental_http3
+        }
+    }
+}
+
+# --- API (Django, all routes) ---
+api.marrigold.com.ng {
+    encode gzip zstd
+
+    # Security headers
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Permissions-Policy "geolocation=(), microphone=(), camera=()"
+        -Server
+    }
+
+    # Static files — served directly by Caddy
+    handle /static/* {
+        root * /srv/marrigold/backend/staticfiles
+        file_server
+        header Cache-Control "public, max-age=31536000, immutable"
+    }
+
+    # Webhooks — must bypass any future caching
+    handle /api/webhooks/* {
+        reverse_proxy unix//run/marrigold/api.sock {
+            header_up Host {host}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+        }
+        header Cache-Control "no-store"
+    }
+
+    # API — everything else
+    handle /api/* {
+        reverse_proxy unix//run/marrigold/api.sock {
+            header_up Host {host}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+
+    # Admin
+    handle /admin/* {
+        reverse_proxy unix//run/marrigold/api.sock {
+            header_up Host {host}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+
+    # Root → redirect to admin
+    handle / {
+        redir /admin/ 302
+    }
+
+    # Health check — no cache
+    handle /healthz {
+        reverse_proxy unix//run/marrigold/api.sock
+        header Cache-Control "no-store"
+    }
+
+    log {
+        output file /var/log/caddy/api.marrigold.com.ng.log {
+            roll_size 50MiB
+            roll_keep 10
+        }
+        level INFO
+    }
+}

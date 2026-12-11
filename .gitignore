@@ -1,0 +1,37 @@
+# Secrets (broader than backend's — covers any future .env in frontend too)
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Node / frontend (future — safe even if the folder doesn't exist yet)
+node_modules/
+.next/
+dist/
+build/
+*.log
+*.tsbuildinfo
+
+# Python artifacts at any level (redundant with backend/.gitignore, but safe)
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Database dumps / backups
+*.sqlite3
+*.dump
+backups/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo

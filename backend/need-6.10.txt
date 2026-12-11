@@ -1,0 +1,1703 @@
+<file path="marrigold/api.py">
+"""Central assembly of the MarriGold Ninja API.
+
+Each app contributes a Router; we attach them here exactly once.
+"""
+from __future__ import annotations
+
+from apps.chopsmart.api.customer import menu_router
+from apps.core.api import api
+from apps.core.diagnostics import diagnostics_router
+from apps.notifications.api import notifications_router
+from apps.orders.api.customer import orders_router
+from apps.orders.api.kitchen import kitchen_router
+from apps.orders.api.payments import payments_router
+from apps.orders.api.webhooks import webhooks_router
+from apps.users.api import auth_router
+from apps.users.api_me import me_router
+from apps.users.api_oauth import oauth_router
+from apps.zones.api import zones_router
+
+api.add_router("/auth", auth_router)
+api.add_router("/auth/oauth", oauth_router)
+api.add_router("/me", me_router)
+api.add_router("/me", notifications_router)
+api.add_router("/_diag", diagnostics_router)
+api.add_router("/menu", menu_router)
+api.add_router("/zones", zones_router)
+api.add_router("/orders", orders_router)
+api.add_router("/payments", payments_router)
+api.add_router("/kitchen", kitchen_router)
+api.add_router("/webhooks", webhooks_router)
+
+__all__ = ["api"]
+</file>
+
+<file path="apps/notifications/services/notifications.py">
+"""Notification service — the single entry point for firing notifications.
+
+Public API:
+- ``notify(user, kind, context=...)`` — synchronous fanout. Creates the
+  Notification row + dispatches all channels inline. Blocks on provider
+  HTTP calls (~300ms). Use for events where the caller is directly waiting.
+- ``notify_async(user, kind, context=...)`` — creates the Notification
+  row synchronously, dispatches provider calls via a thread pool. Returns
+  immediately. Use from ``transaction.on_commit()`` in high-volume paths.
+  In tests (pytest in sys.modules), runs fully synchronously.
+- ``send_otp(phone, code, ttl_minutes)`` — SMS-only, bypasses the
+  Notification model. Raises on failure so the endpoint can return 500.
+
+Neither ``notify()`` nor ``notify_async()`` ever raises for provider
+failures — the in-app row is created regardless, and per-channel status
+is recorded on the row.
+"""
+from __future__ import annotations
+
+import logging
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+from django.utils import timezone
+
+from apps.core.enums import (
+    NotificationDeliveryStatus,
+    NotificationKind,
+)
+
+from .exceptions import NotificationDeliveryError
+from .providers import get_provider
+
+logger = logging.getLogger(__name__)
+
+# Background dispatcher for notify_async in production.
+# Replaced by Procrastinate in Stage 6G.
+_notify_executor = ThreadPoolExecutor(
+    max_workers=5, thread_name_prefix="mg-notify-"
+)
+
+
+# ---------------------------------------------------------------------------
+# Routing table
+# ---------------------------------------------------------------------------
+
+DEFAULT_ROUTING = {
+    "in_app": True,
+    "sms": False,
+    "email": False,
+    "whatsapp": False,
+}
+
+ROUTING = {
+    NotificationKind.ORDER_PLACED:         {"in_app": True, "sms": True,  "email": True,  "whatsapp": False},
+    NotificationKind.ORDER_CANCELLED:      {"in_app": True, "sms": True,  "email": True,  "whatsapp": False},
+    NotificationKind.ORDER_PREPARING:      {"in_app": True, "sms": False, "email": False, "whatsapp": False},
+    NotificationKind.ORDER_READY:          {"in_app": True, "sms": True,  "email": True,  "whatsapp": False},
+    NotificationKind.ORDER_DISPATCHED:     {"in_app": True, "sms": True,  "email": True,  "whatsapp": False},
+    NotificationKind.ORDER_DELIVERED:      {"in_app": True, "sms": False, "email": True,  "whatsapp": False},
+    NotificationKind.PAYMENT_SUCCEEDED:    {"in_app": True, "sms": False, "email": True,  "whatsapp": False},
+    NotificationKind.PAYMENT_FAILED:       {"in_app": True, "sms": False, "email": True,  "whatsapp": False},
+    NotificationKind.WITHDRAWAL_SUCCEEDED: {"in_app": True, "sms": True,  "email": True,  "whatsapp": False},
+    NotificationKind.WITHDRAWAL_FAILED:    {"in_app": True, "sms": True,  "email": True,  "whatsapp": False},
+    NotificationKind.BONUS_EXPIRING_D14:   {"in_app": True, "sms": False, "email": True,  "whatsapp": False},
+    NotificationKind.BONUS_EXPIRING_D3:    {"in_app": True, "sms": True,  "email": True,  "whatsapp": False},
+    NotificationKind.BONUS_EXPIRING_D1:    {"in_app": True, "sms": True,  "email": True,  "whatsapp": False},
+    NotificationKind.BONUS_EXPIRED:        {"in_app": True, "sms": False, "email": False, "whatsapp": False},
+    NotificationKind.PASSWORD_CHANGED:      {"in_app": True, "sms": False, "email": True,  "whatsapp": False},
+}
+
+
+# ---------------------------------------------------------------------------
+# Internal: provider fanout
+# ---------------------------------------------------------------------------
+
+
+def _dispatch(notif, user, composed, routing, prefs) -> None:
+    """Do provider calls and persist per-channel statuses.
+
+    Never raises. Provider failures are logged and recorded on the row.
+    Runs inline (in ``notify``) or in a background thread (in ``notify_async``).
+    """
+    provider = get_provider()
+
+    # SMS
+    if routing.get("sms") and prefs.sms_enabled and user.phone_number:
+        try:
+            provider.send_sms(user.phone_number, composed.body)
+            notif.sms_status = NotificationDeliveryStatus.SENT
+        except Exception as exc:
+            notif.sms_status = NotificationDeliveryStatus.FAILED
+            notif.sms_error = str(exc)[:200]
+            logger.warning(
+                "SMS dispatch failed for notification %s: %s",
+                notif.pk, exc,
+            )
+        notif.sms_attempted_at = timezone.now()
+    else:
+        notif.sms_status = NotificationDeliveryStatus.SKIPPED
+
+    # Email
+    if routing.get("email") and prefs.email_enabled and user.email:
+        try:
+            provider.send_email(
+                user.email,
+                composed.title,
+                html=composed.body,
+                text=composed.body,
+                from_email=composed.from_email,
+            )
+            notif.email_status = NotificationDeliveryStatus.SENT
+        except Exception as exc:
+            notif.email_status = NotificationDeliveryStatus.FAILED
+            notif.email_error = str(exc)[:200]
+            logger.warning(
+                "Email dispatch failed for notification %s: %s",
+                notif.pk, exc,
+            )
+        notif.email_attempted_at = timezone.now()
+    else:
+        notif.email_status = NotificationDeliveryStatus.SKIPPED
+
+    # WhatsApp
+    if routing.get("whatsapp") and prefs.whatsapp_enabled and user.phone_number:
+        try:
+            provider.send_whatsapp(user.phone_number, composed.body)
+            notif.whatsapp_status = NotificationDeliveryStatus.SENT
+        except Exception as exc:
+            notif.whatsapp_status = NotificationDeliveryStatus.FAILED
+            notif.whatsapp_error = str(exc)[:200]
+            logger.warning(
+                "WhatsApp dispatch failed for notification %s: %s",
+                notif.pk, exc,
+            )
+        notif.whatsapp_attempted_at = timezone.now()
+    else:
+        notif.whatsapp_status = NotificationDeliveryStatus.SKIPPED
+
+    notif.save(
+        update_fields=[
+            "sms_status", "sms_attempted_at", "sms_error",
+            "email_status", "email_attempted_at", "email_error",
+            "whatsapp_status", "whatsapp_attempted_at", "whatsapp_error",
+        ]
+    )
+
+
+def _create_notification_row(user, kind, composed, context, link, expires_at):
+    """Lazy imports keep this module importable from models without cycles."""
+    from apps.notifications.models import Notification
+
+    return Notification.objects.create(
+        user=user,
+        kind=kind,
+        title=composed.title,
+        body=composed.body,
+        payload=context,
+        link=link,
+        expires_at=expires_at,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def notify(
+    user,
+    kind: str,
+    *,
+    context: dict,
+    link: str = "",
+    expires_at=None,
+    channels_override: dict | None = None,
+):
+    """Synchronous notify. Blocks on provider calls.
+
+    Use from places where the caller is directly waiting (order placement
+    endpoints, cancellation endpoints). For batch or webhook paths, use
+    ``notify_async`` from inside ``transaction.on_commit``.
+
+    Raises ``KeyError`` if ``context`` is missing a required field for this
+    kind — that's a code bug, not a runtime error.
+    """
+    from apps.notifications.models import NotificationPreference
+    from .copy import compose
+
+    composed = compose(kind, context)
+    routing = channels_override or ROUTING.get(kind, DEFAULT_ROUTING)
+    prefs = NotificationPreference.for_user(user)
+
+    notif = _create_notification_row(
+        user, kind, composed, context, link, expires_at
+    )
+    _dispatch(notif, user, composed, routing, prefs)
+    return notif
+
+
+def notify_async(
+    user,
+    kind: str,
+    *,
+    context: dict,
+    link: str = "",
+    expires_at=None,
+    channels_override: dict | None = None,
+):
+    """Create row synchronously, dispatch provider calls asynchronously.
+
+    Three execution modes (in priority order):
+
+    1. **pytest** (`"pytest" in sys.modules`): synchronous. Tests need
+       deterministic ordering with on_commit callbacks.
+    2. **Procrastinate enabled** (`PROCRASTINATE_ENABLED=1`): in-app row
+       created synchronously; provider dispatch deferred to a worker.
+       Requires a running Procrastinate worker.
+    3. **Default (dev with Procrastinate disabled)**: fully synchronous
+       (thread pool removed). Slower but no infrastructure needed.
+
+    The thread pool path from Stage 6D is **gone** — it silently leaked
+    threads and had no retry semantics. Procrastinate handles retries.
+    """
+    from apps.notifications.models import NotificationPreference
+    from .copy import compose
+
+    composed = compose(kind, context)
+    routing = channels_override or ROUTING.get(kind, DEFAULT_ROUTING)
+    prefs = NotificationPreference.for_user(user)
+
+    notif = _create_notification_row(
+        user, kind, composed, context, link, expires_at
+    )
+
+    if "pytest" in sys.modules:
+        # Deterministic: no deferral in tests.
+        _dispatch(notif, user, composed, routing, prefs)
+        return notif
+
+    from django.conf import settings
+
+    if getattr(settings, "PROCRASTINATE_ENABLED", False):
+        from apps.core.tasks import app as task_app
+
+        try:
+            task_app.defer_async(
+                "notifications.dispatch",
+                notification_id=notif.pk,
+            )
+        except Exception as exc:
+            # Queue down → fall back to sync so the notification still
+            # goes out. The in-app row already exists, so this just
+            # delays SMS/email slightly.
+            logger.warning(
+                "notify_async: defer failed (%s) — falling back to sync",
+                exc,
+            )
+            _dispatch(notif, user, composed, routing, prefs)
+    else:
+        # Dev mode with Procrastinate disabled: sync.
+        _dispatch(notif, user, composed, routing, prefs)
+
+    return notif
+
+def send_otp(phone: str, code: str, ttl_minutes: int = 5) -> None:
+    """Deliver an OTP code via SMS. Raises on provider failure."""
+    message = (
+        f"Your MarriGold verification code is {code}. "
+        f"Valid for {ttl_minutes} minutes."
+    )
+    try:
+        get_provider().send_sms(phone, message)
+    except Exception as exc:
+        raise NotificationDeliveryError(
+            f"OTP SMS failed: {exc}"
+        ) from exc
+</file>
+
+<file path="apps/notifications/services/copy.py">
+"""Centralized notification copy.
+
+Every ``notify(kind, context)`` call routes through ``compose(kind, context)``
+to produce a ``title``, ``body``, and ``from_email``. The same ``body`` goes
+to SMS and email text — email HTML is the body wrapped in a minimal shell
+by the provider.
+
+Copy rules (from the prompts doc):
+- Plain on money, cutoffs, refunds, errors.
+- Never say "Another spoon?" on a money message.
+- SMS body ≤ ~160 chars where possible.
+- "Chop well" and "Sharp" only where copy explicitly allows.
+- No emoji on money messages.
+
+Adding a new ``NotificationKind`` requires a corresponding case here — a
+test enforces coverage.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from apps.core.enums import NotificationKind
+
+
+DEFAULT_FROM_EMAIL = "noreply@marrigold.com.ng"
+ORDER_FROM_EMAIL = "kitchen@marrigold.com.ng"
+
+
+@dataclass(frozen=True)
+class ComposedMessage:
+    title: str
+    body: str
+    from_email: str
+
+
+class _MissingContext(KeyError):
+    """Raised when a required context field is missing."""
+
+
+def _need(context: dict, key: str):
+    try:
+        return context[key]
+    except KeyError:
+        raise _MissingContext(
+            f"notification context missing required key '{key}'"
+        ) from None
+
+
+def _short_id(public_id) -> str:
+    """First 8 chars of an order's public_id, uppercase. e.g. 'MG-AB12CD34'."""
+    return f"MG-{str(public_id).split('-')[0].upper()}"
+
+
+def _naira(amount_kobo: int) -> str:
+    """₦ symbol + formatted naira, e.g. ₦2,500."""
+    naira = amount_kobo // 100
+    return f"₦{naira:,}"
+
+
+def _coins(amount_kobo: int) -> str:
+    """Coin count for bonus messages: 1 coin = 100 kobo."""
+    return f"{amount_kobo // 100:,}"
+
+
+# ---------------------------------------------------------------------------
+# Per-kind composers
+# ---------------------------------------------------------------------------
+
+
+def _order_placed(c: dict) -> ComposedMessage:
+    return ComposedMessage(
+        title="Order placed",
+        body=(
+            f"Your order {_short_id(_need(c, 'order_public_id'))} "
+            f"is confirmed. We'll let you know when the kitchen starts."
+        ),
+        from_email=ORDER_FROM_EMAIL,
+    )
+
+
+def _order_cancelled(c: dict) -> ComposedMessage:
+    return ComposedMessage(
+        title="Order cancelled",
+        body=(
+            f"Order {_short_id(_need(c, 'order_public_id'))} "
+            f"has been cancelled. Coins are back in your wallet."
+        ),
+        from_email=ORDER_FROM_EMAIL,
+    )
+
+
+def _order_preparing(c: dict) -> ComposedMessage:
+    return ComposedMessage(
+        title="Your order is cooking",
+        body=(
+            f"Order {_short_id(_need(c, 'order_public_id'))} "
+            f"just went on the fire. We'll ping you when it's ready."
+        ),
+        from_email=ORDER_FROM_EMAIL,
+    )
+
+
+def _order_ready(c: dict) -> ComposedMessage:
+    return ComposedMessage(
+        title="Your order is ready",
+        body=(
+            f"Order {_short_id(_need(c, 'order_public_id'))} is ready. "
+            f"Pick it up or wait for dispatch."
+        ),
+        from_email=ORDER_FROM_EMAIL,
+    )
+
+
+def _order_dispatched(c: dict) -> ComposedMessage:
+    return ComposedMessage(
+        title="On the way",
+        body=(
+            f"Order {_short_id(_need(c, 'order_public_id'))} "
+            f"is on its way to you."
+        ),
+        from_email=ORDER_FROM_EMAIL,
+    )
+
+
+def _order_delivered(c: dict) -> ComposedMessage:
+    return ComposedMessage(
+        title="Delivered",
+        body=(
+            f"Order {_short_id(_need(c, 'order_public_id'))} was delivered. "
+            f"Enjoy — and tell us how it was."
+        ),
+        from_email=ORDER_FROM_EMAIL,
+    )
+
+
+def _payment_succeeded(c: dict) -> ComposedMessage:
+    amount = _naira(_need(c, "amount_kobo"))
+    return ComposedMessage(
+        title="Payment received",
+        body=f"Payment of {amount} was successful. Your coins are ready.",
+        from_email=DEFAULT_FROM_EMAIL,
+    )
+
+
+def _payment_failed(c: dict) -> ComposedMessage:
+    amount = _naira(_need(c, "amount_kobo"))
+    return ComposedMessage(
+        title="Payment failed",
+        body=(
+            f"Payment of {amount} didn't go through. "
+            f"Please try again or use a different method."
+        ),
+        from_email=DEFAULT_FROM_EMAIL,
+    )
+
+
+def _withdrawal_succeeded(c: dict) -> ComposedMessage:
+    amount = _naira(_need(c, "amount_kobo"))
+    return ComposedMessage(
+        title="Withdrawal sent",
+        body=(
+            f"{amount} has been sent to your bank account. "
+            f"It should arrive shortly."
+        ),
+        from_email=DEFAULT_FROM_EMAIL,
+    )
+
+
+def _withdrawal_failed(c: dict) -> ComposedMessage:
+    amount = _naira(_need(c, "amount_kobo"))
+    return ComposedMessage(
+        title="Withdrawal failed",
+        body=(
+            f"{amount} withdrawal failed. Coins have been returned to "
+            f"your wallet. Please check your bank details."
+        ),
+        from_email=DEFAULT_FROM_EMAIL,
+    )
+
+
+def _bonus_expiring_d14(c: dict) -> ComposedMessage:
+    coins = _coins(_need(c, "amount_kobo"))
+    return ComposedMessage(
+        title="Bonus coins expiring",
+        body=(
+            f"You have {coins} bonus coins expiring in 14 days. "
+            f"Use them before they go!"
+        ),
+        from_email=DEFAULT_FROM_EMAIL,
+    )
+
+
+def _bonus_expiring_d3(c: dict) -> ComposedMessage:
+    coins = _coins(_need(c, "amount_kobo"))
+    return ComposedMessage(
+        title="3 days left",
+        body=f"{coins} bonus coins expire in 3 days. Order now!",
+        from_email=DEFAULT_FROM_EMAIL,
+    )
+
+
+def _bonus_expiring_d1(c: dict) -> ComposedMessage:
+    coins = _coins(_need(c, "amount_kobo"))
+    return ComposedMessage(
+        title="Expiring tomorrow",
+        body=f"{coins} bonus coins expire tomorrow. Don't let them go!",
+        from_email=DEFAULT_FROM_EMAIL,
+    )
+
+
+def _bonus_expired(c: dict) -> ComposedMessage:
+    coins = _coins(_need(c, "amount_kobo"))
+    return ComposedMessage(
+        title="Bonus coins expired",
+        body=(
+            f"{coins} bonus coins expired today. "
+            f"Top up anytime to keep earning."
+        ),
+        from_email=DEFAULT_FROM_EMAIL,
+    )
+
+def _password_changed(c: dict) -> ComposedMessage:
+    return ComposedMessage(
+        title="Password changed",
+        body=(
+            "Your MarriGold password was changed. "
+            "If this wasn't you, contact support immediately."
+        ),
+        from_email=DEFAULT_FROM_EMAIL,
+    )
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+_COMPOSERS = {
+    NotificationKind.ORDER_PLACED: _order_placed,
+    NotificationKind.ORDER_CANCELLED: _order_cancelled,
+    NotificationKind.ORDER_PREPARING: _order_preparing,
+    NotificationKind.ORDER_READY: _order_ready,
+    NotificationKind.ORDER_DISPATCHED: _order_dispatched,
+    NotificationKind.ORDER_DELIVERED: _order_delivered,
+    NotificationKind.PAYMENT_SUCCEEDED: _payment_succeeded,
+    NotificationKind.PAYMENT_FAILED: _payment_failed,
+    NotificationKind.WITHDRAWAL_SUCCEEDED: _withdrawal_succeeded,
+    NotificationKind.WITHDRAWAL_FAILED: _withdrawal_failed,
+    NotificationKind.BONUS_EXPIRING_D14: _bonus_expiring_d14,
+    NotificationKind.BONUS_EXPIRING_D3: _bonus_expiring_d3,
+    NotificationKind.BONUS_EXPIRING_D1: _bonus_expiring_d1,
+    NotificationKind.BONUS_EXPIRED: _bonus_expired,
+    NotificationKind.PASSWORD_CHANGED: _password_changed,
+}
+
+
+def compose(kind: str, context: dict) -> ComposedMessage:
+    """Produce the rendered ``ComposedMessage`` for ``kind``.
+
+    Raises ``KeyError`` if a required context field is missing — callers
+    should provide the documented shape. A test enforces all kinds.
+    """
+    composer = _COMPOSERS.get(kind)
+    if composer is None:
+        raise ValueError(f"no composer registered for kind '{kind}'")
+    return composer(context)
+
+
+def all_kinds() -> list[str]:
+    """All kinds this module knows how to compose. Used by coverage tests."""
+    return list(_COMPOSERS.keys())
+</file>
+
+<file path="apps/notifications/services/composite.py">
+"""Composite provider — routes each channel to its own sub-provider.
+
+Lets the host configure Termii without Resend, Resend without Termii,
+or both together. Each channel is independent:
+- ``send_sms`` calls ``sms_provider`` if set, else raises (send_otp
+  requires it; notify() catches and records failure).
+- ``send_email`` calls ``email_provider`` if set, else raises.
+- ``send_whatsapp`` calls ``whatsapp_provider`` if set, else raises.
+"""
+from __future__ import annotations
+
+from .exceptions import NotificationDeliveryError
+from .providers import NotificationProvider
+
+
+class CompositeProvider(NotificationProvider):
+    def __init__(
+        self,
+        *,
+        sms_provider: NotificationProvider | None = None,
+        email_provider: NotificationProvider | None = None,
+        whatsapp_provider: NotificationProvider | None = None,
+    ) -> None:
+        self.sms_provider = sms_provider
+        self.email_provider = email_provider
+        self.whatsapp_provider = whatsapp_provider
+
+    def send_sms(self, phone: str, message: str) -> None:
+        if self.sms_provider is None:
+            raise NotificationDeliveryError("SMS provider not configured")
+        self.sms_provider.send_sms(phone, message)
+
+    def send_email(
+        self,
+        to: str,
+        subject: str,
+        *,
+        html: str,
+        text: str,
+        from_email: str | None = None,
+    ) -> None:
+        if self.email_provider is None:
+            raise NotificationDeliveryError("Email provider not configured")
+        self.email_provider.send_email(
+            to, subject, html=html, text=text, from_email=from_email
+        )
+
+    def send_whatsapp(self, phone: str, message: str) -> None:
+        if self.whatsapp_provider is None:
+            raise NotificationDeliveryError("WhatsApp provider not configured")
+        self.whatsapp_provider.send_whatsapp(phone, message)
+</file>
+
+<file path="apps/notifications/services/resend.py">
+"""Resend email provider.
+
+Requires ``settings.RESEND_API_KEY``. Sends transactional email via
+Resend's REST API (``POST /emails``).
+
+Fields marked ``# UNVERIFIED`` need confirmation against a live account.
+"""
+from __future__ import annotations
+
+from django.utils import html, text
+import httpx
+from django.conf import settings
+
+from .exceptions import NotificationDeliveryError
+from .providers import NotificationProvider
+
+_REQUEST_TIMEOUT_SECONDS = 15.0
+
+
+class ResendEmailProvider(NotificationProvider):
+    def __init__(self, api_key: str | None = None) -> None:
+        self.api_key = (
+            api_key or getattr(settings, "RESEND_API_KEY", "")
+        ).strip()
+        if not self.api_key:
+            raise NotificationDeliveryError("RESEND_API_KEY is not configured")
+        self.from_email = getattr(
+            settings, "RESEND_FROM_EMAIL", "noreply@marrigold.ng"
+        ).strip()
+        self.base_url = getattr(
+            settings, "RESEND_BASE_URL", "https://api.resend.com"
+        ).rstrip("/")
+
+    def send_email(
+        self,
+        to: str,
+        subject: str,
+        *,
+        html: str,
+        text: str,
+        from_email: str | None = None,
+    ) -> None:
+        # UNVERIFIED: Resend /emails body shape. Docs show:
+        # {from, to, subject, html, text} with 'to' as array or string.
+        sender = (from_email or self.from_email).strip()
+        payload = {
+            "from": sender,
+            "to": [to],
+            "subject": subject,
+            "html": html,
+            "text": text,
+        }
+
+        try:
+            response = httpx.post(
+                f"{self.base_url}/emails",
+                json=payload,
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                },
+                timeout=_REQUEST_TIMEOUT_SECONDS,
+            )
+        except httpx.HTTPError as exc:
+            raise NotificationDeliveryError(
+                f"Resend request failed: {exc}"
+            ) from exc
+
+        if response.status_code not in (200, 201):
+            raise NotificationDeliveryError(
+                f"Resend returned {response.status_code}: "
+                f"{response.text[:200]}"
+            )
+
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise NotificationDeliveryError(
+                f"Resend returned non-JSON body: {response.text[:200]}"
+            ) from exc
+
+        # UNVERIFIED: success body {id: "..."}.
+        if not body.get("id"):
+            raise NotificationDeliveryError(
+                f"Resend response missing 'id': {response.text[:200]}"
+            )
+</file>
+
+<file path="apps/notifications/services/termii.py">
+"""Termii SMS provider.
+
+Reference implementation for Nigerian SMS delivery via Termii.
+Requires ``settings.TERMII_API_KEY``.
+
+Fields marked ``# UNVERIFIED`` need confirmation against a live Termii
+account. Termii sometimes returns HTTP 200 with a body-level error code;
+this provider checks both.
+
+⚠️  ChopSmart does NOT handle or secure funds. The host registers their own
+Termii account, key, and sender ID. The plugin is a notification dispatcher;
+the host owns the SMS rail.
+"""
+from __future__ import annotations
+
+import httpx
+from django.conf import settings
+
+from .exceptions import NotificationDeliveryError
+from .providers import NotificationProvider
+
+_REQUEST_TIMEOUT_SECONDS = 15.0
+
+
+def _normalize_phone(phone: str) -> str:
+    """Termii expects ``2348012345678`` (no leading ``+``).
+
+    UNVERIFIED: if the live API rejects numbers without a country code,
+    this helper handles the ``+234...`` → ``234...`` common case only.
+    """
+    return phone.lstrip("+")
+
+
+class TermiiSMSProvider(NotificationProvider):
+    def __init__(self, api_key: str | None = None) -> None:
+        self.api_key = (
+            api_key or getattr(settings, "TERMII_API_KEY", "")
+        ).strip()
+        if not self.api_key:
+            raise NotificationDeliveryError("TERMII_API_KEY is not configured")
+        self.sender_id = getattr(
+            settings, "TERMII_SENDER_ID", "MarriGold"
+        ).strip()
+        self.base_url = getattr(
+            settings, "TERMII_BASE_URL", "https://api.ng.termii.com"
+        ).rstrip("/")
+
+    def send_sms(self, phone: str, message: str) -> None:
+        # UNVERIFIED: Termii's /api/sms/send body shape. Docs show:
+        # {api_key, to, from, sms, type: "plain", channel: "generic"}.
+        payload = {
+            "api_key": self.api_key,
+            "to": _normalize_phone(phone),
+            "from": self.sender_id,
+            "sms": message,
+            "type": "plain",
+            "channel": "generic",
+        }
+
+        try:
+            response = httpx.post(
+                f"{self.base_url}/api/sms/send",
+                json=payload,
+                timeout=_REQUEST_TIMEOUT_SECONDS,
+            )
+        except httpx.HTTPError as exc:
+            raise NotificationDeliveryError(
+                f"Termii request failed: {exc}"
+            ) from exc
+
+        if response.status_code != 200:
+            raise NotificationDeliveryError(
+                f"Termii returned {response.status_code}: "
+                f"{response.text[:200]}"
+            )
+
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise NotificationDeliveryError(
+                f"Termii returned non-JSON body: {response.text[:200]}"
+            ) from exc
+
+        # UNVERIFIED: success body {code: "ok", message_id: "..."}.
+        # Error body {code: "error", message: "..."}. If Termii adds more
+        # success codes, loosen this check.
+        if body.get("code") != "ok":
+            raise NotificationDeliveryError(
+                f"Termii error: {body.get('message', 'unknown')}"
+            )
+</file>
+
+<file path="apps/notifications/models.py">
+"""In-app notifications + user channel preferences.
+
+Design:
+- A ``Notification`` row IS the in-app channel. If it exists, the
+  front end can display it. SMS and email are additional dispatches
+  whose status is tracked on the same row.
+- ``NotificationPreference`` controls per-user opt-in per channel.
+  SMS is opt-in (default off). Email is on by default. WhatsApp is
+  opt-in and deferred until Meta approval.
+- Notifications are user-facing; OTP is deliberately excluded (it's a
+  security artifact, sent directly via SMS, never appears in the feed).
+"""
+from __future__ import annotations
+
+from django.conf import settings
+from django.db import models
+from django.utils import timezone
+
+from apps.core.enums import (
+    NotificationDeliveryStatus,
+    NotificationKind,
+)
+
+
+class Notification(models.Model):
+    """A single user-facing notification.
+
+    The row existing === the in-app channel succeeded. SMS/email status
+    tracks best-effort dispatch attempts (they never fail this row).
+    """
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="notifications",
+    )
+    kind = models.CharField(
+        max_length=32, choices=NotificationKind.choices, db_index=True
+    )
+    title = models.CharField(max_length=120)
+    body = models.TextField(help_text="Plain text.")
+    payload = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Structured data for front-end routing (e.g. {'order_id': 42}).",
+    )
+    link = models.CharField(
+        max_length=200,
+        blank=True,
+        default="",
+        help_text="Optional deep-link relative path (e.g. '/orders/abc').",
+    )
+
+    read_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    expires_at = models.DateTimeField(
+        null=True, blank=True, db_index=True,
+        help_text="Transient notifications (e.g. bonus expiring) get a TTL.",
+    )
+
+    sms_status = models.CharField(
+        max_length=16,
+        choices=NotificationDeliveryStatus.choices,
+        default=NotificationDeliveryStatus.SKIPPED,
+    )
+    sms_attempted_at = models.DateTimeField(null=True, blank=True)
+    sms_error = models.CharField(max_length=200, blank=True, default="")
+
+    email_status = models.CharField(
+        max_length=16,
+        choices=NotificationDeliveryStatus.choices,
+        default=NotificationDeliveryStatus.SKIPPED,
+    )
+    email_attempted_at = models.DateTimeField(null=True, blank=True)
+    email_error = models.CharField(max_length=200, blank=True, default="")
+
+    whatsapp_status = models.CharField(
+        max_length=16,
+        choices=NotificationDeliveryStatus.choices,
+        default=NotificationDeliveryStatus.SKIPPED,
+    )
+    whatsapp_attempted_at = models.DateTimeField(null=True, blank=True)
+    whatsapp_error = models.CharField(max_length=200, blank=True, default="")
+
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["user", "read_at", "-created_at"]),
+            models.Index(fields=["user", "kind", "-created_at"]),
+        ]
+
+    def __str__(self) -> str:
+        return f"#{self.pk} {self.kind} → {self.user_id}"
+
+    def mark_read(self) -> None:
+        if self.read_at is None:
+            self.read_at = timezone.now()
+            self.save(update_fields=["read_at"])
+
+
+class NotificationPreference(models.Model):
+    """Per-user channel opt-in. One row per user.
+
+    Defaults:
+    - ``in_app_enabled``: True (opt-out not exposed yet; row exists for
+      completeness and future use).
+    - ``email_enabled``: True — email is on by default when the customer
+      has an email on file.
+    - ``sms_enabled``: False — SMS is opt-in (user's explicit choice).
+    - ``whatsapp_enabled``: False — opt-in, deferred channel.
+    - ``marketing_email_enabled``: False — strictly opt-in for non-
+      transactional email.
+    """
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="notification_preferences",
+    )
+    in_app_enabled = models.BooleanField(default=True)
+    email_enabled = models.BooleanField(default=True)
+    sms_enabled = models.BooleanField(default=False)
+    whatsapp_enabled = models.BooleanField(default=False)
+    marketing_email_enabled = models.BooleanField(default=False)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "notification preference"
+        verbose_name_plural = "notification preferences"
+
+    def __str__(self) -> str:
+        return f"Prefs for {self.user_id}"
+
+    @classmethod
+    def for_user(cls, user) -> "NotificationPreference":
+        """Fetch or lazily create the preference row for ``user``."""
+        prefs, _ = cls.objects.get_or_create(user=user)
+        return prefs
+</file>
+
+<file path="apps/users/api_me.py">
+"""Customer/any-user profile and address endpoints.
+
+All routes require auth. No `from __future__ import annotations` here —
+`require_roles`'s functools.wraps + Ninja's eager annotation resolution
+breaks with stringified annotations (see diagnostics.py for the original bug).
+"""
+import re
+
+from django.db import IntegrityError, transaction
+from django.db.models import ProtectedError
+from django.http import HttpResponse
+from ninja import Router, Schema
+from ninja.errors import HttpError
+
+from apps.users.auth import RoleBearer
+from apps.users.models import Address, User
+from apps.zones.models import Zone
+from apps.core.services.rate_limit import enforce_rate_limit
+
+me_router = Router(tags=["me"])
+
+_ANY_AUTH = RoleBearer()
+
+_HANDLE_RE = re.compile(r"^[a-z0-9_-]{3,30}$")
+
+
+# --- Schemas ---
+
+
+class UserProfileOut(Schema):
+    id: int
+    phone_number: str
+    handle: str | None
+    full_name: str
+    email: str
+    role: str
+
+
+class UserUpdateIn(Schema):
+    full_name: str | None = None
+    email: str | None = None
+    handle: str | None = None
+
+
+class AddressOut(Schema):
+    id: int
+    label: str
+    kind: str
+    zone_id: int | None
+    zone_name: str | None
+    street: str
+    landmark: str
+    lat: float | None
+    lng: float | None
+    is_default: bool
+
+
+class AddressCreateIn(Schema):
+    label: str
+    kind: str
+    zone_id: int | None = None
+    street: str = ""
+    landmark: str = ""
+    lat: float | None = None
+    lng: float | None = None
+    is_default: bool = False
+
+
+class AddressUpdateIn(Schema):
+    label: str | None = None
+    kind: str | None = None
+    zone_id: int | None = None
+    street: str | None = None
+    landmark: str | None = None
+    lat: float | None = None
+    lng: float | None = None
+    is_default: bool | None = None
+
+
+# --- Helpers ---
+
+
+def _user_out(user: User) -> UserProfileOut:
+    return UserProfileOut(
+        id=user.id,
+        phone_number=user.phone_number,
+        handle=user.handle,
+        full_name=user.full_name,
+        email=user.email,
+        role=user.role,
+    )
+
+
+def _address_out(address: Address) -> AddressOut:
+    return AddressOut(
+        id=address.id,
+        label=address.label,
+        kind=address.kind,
+        zone_id=address.zone_id,
+        zone_name=address.zone.name if address.zone_id else None,
+        street=address.street,
+        landmark=address.landmark,
+        lat=address.lat,
+        lng=address.lng,
+        is_default=address.is_default,
+    )
+
+
+def _validate_handle(user: User, raw: str) -> str:
+    h = raw.strip().lower()
+    if not _HANDLE_RE.fullmatch(h):
+        raise HttpError(
+            400, "handle must be 3-30 characters: a-z, 0-9, underscore, hyphen"
+        )
+    if User.objects.filter(handle=h).exclude(pk=user.pk).exists():
+        raise HttpError(400, f"handle '{h}' is already taken")
+    return h
+
+
+def _validate_address(kind: str, zone_id: int | None, street: str) -> None:
+    if kind == "campus":
+        if zone_id is None:
+            raise HttpError(400, "campus address requires zone_id")
+        if not Zone.objects.filter(pk=zone_id, is_active=True).exists():
+            raise HttpError(400, "zone not found or inactive")
+    elif kind == "off_campus":
+        if not street.strip():
+            raise HttpError(400, "off-campus address requires a non-empty street")
+    else:
+        raise HttpError(400, f"invalid kind '{kind}'")
+
+
+# --- Profile ---
+
+
+@me_router.get("", auth=_ANY_AUTH, response=UserProfileOut)
+def get_me(request):
+    return _user_out(request.auth)
+
+
+@me_router.patch("", auth=_ANY_AUTH, response=UserProfileOut)
+def update_me(request, payload: UserUpdateIn):
+    user = request.auth
+    data = payload.model_dump(exclude_unset=True)
+    update_fields: list[str] = []
+
+    if "full_name" in data and data["full_name"] is not None:
+        user.full_name = data["full_name"].strip()
+        update_fields.append("full_name")
+
+    if "email" in data and data["email"] is not None:
+        new_email = data["email"].strip().lower()
+        if new_email:
+            exists = (
+                User.objects
+                .filter(email__iexact=new_email)
+                .exclude(pk=user.pk)
+                .exists()
+            )
+            if exists:
+                raise HttpError(400, f"email '{new_email}' is already in use")
+        user.email = new_email
+        update_fields.append("email")
+
+    if "handle" in data:
+        raw = data["handle"]
+        if raw is None or raw.strip() == "":
+            user.handle = None
+        else:
+            user.handle = _validate_handle(user, raw)
+        update_fields.append("handle")
+
+    if update_fields:
+        try:
+            user.save(update_fields=update_fields)
+        except IntegrityError:
+            raise HttpError(400, "handle is already taken") from None
+
+    return _user_out(user)
+
+
+# --- Addresses ---
+
+
+@me_router.get("/addresses", auth=_ANY_AUTH, response=list[AddressOut])
+def list_my_addresses(request):
+    qs = (
+        Address.objects
+        .filter(user=request.auth)
+        .select_related("zone")
+        .order_by("-is_default", "-created_at")
+    )
+    return [_address_out(a) for a in qs]
+
+
+@me_router.post(
+    "/addresses", auth=_ANY_AUTH, response={201: AddressOut}
+)
+def create_my_address(request, payload: AddressCreateIn):
+    enforce_rate_limit(
+        f"address-create:user:{request.auth.id}",
+        window_seconds=10 * 60,
+        max_attempts=5,
+    )
+    _validate_address(payload.kind, payload.zone_id, payload.street)
+
+    with transaction.atomic():
+        if payload.is_default:
+            Address.objects.filter(
+                user=request.auth, is_default=True
+            ).update(is_default=False)
+
+        address = Address.objects.create(
+            user=request.auth,
+            label=payload.label.strip(),
+            kind=payload.kind,
+            zone_id=payload.zone_id if payload.kind == "campus" else None,
+            street=payload.street.strip() if payload.kind == "off_campus" else "",
+            landmark=payload.landmark.strip(),
+            lat=payload.lat,
+            lng=payload.lng,
+            is_default=payload.is_default,
+        )
+
+    address = Address.objects.select_related("zone").get(pk=address.pk)
+    return 201, _address_out(address)
+
+
+@me_router.patch(
+    "/addresses/{address_id}", auth=_ANY_AUTH, response=AddressOut
+)
+def update_my_address(request, address_id: int, payload: AddressUpdateIn):
+    address = (
+        Address.objects
+        .filter(pk=address_id, user=request.auth)
+        .select_related("zone")
+        .first()
+    )
+    if address is None:
+        raise HttpError(404, "address not found")
+
+    data = payload.model_dump(exclude_unset=True)
+
+    # Merge current state with updates
+    merged_kind = data.get("kind", address.kind) or address.kind
+    merged_zone_id = data["zone_id"] if "zone_id" in data else address.zone_id
+    merged_street = data["street"] if "street" in data else address.street
+
+    # If kind is changing, do NOT silently carry over the required field —
+    # force the caller to provide it explicitly.
+    if "kind" in data and data["kind"] is not None and data["kind"] != address.kind:
+        if data["kind"] == "campus" and "zone_id" not in data:
+            merged_zone_id = None
+        if data["kind"] == "off_campus" and "street" not in data:
+            merged_street = ""
+
+    # Enforce kind/zone/street consistency on the merged state
+    if merged_kind == "campus":
+        merged_street = ""
+    elif merged_kind == "off_campus":
+        merged_zone_id = None
+
+    # Validate merged state
+    _validate_address(merged_kind, merged_zone_id, merged_street or "")
+
+    with transaction.atomic():
+        if "label" in data and data["label"] is not None:
+            address.label = data["label"].strip()
+        address.kind = merged_kind
+        address.zone_id = merged_zone_id
+        address.street = (merged_street or "").strip()
+        if "landmark" in data and data["landmark"] is not None:
+            address.landmark = data["landmark"].strip()
+        if "lat" in data:
+            address.lat = data["lat"]
+        if "lng" in data:
+            address.lng = data["lng"]
+        if "is_default" in data and data["is_default"] is not None:
+            if data["is_default"]:
+                Address.objects.filter(
+                    user=request.auth, is_default=True
+                ).exclude(pk=address.pk).update(is_default=False)
+            address.is_default = data["is_default"]
+        address.save()
+
+    address = Address.objects.select_related("zone").get(pk=address.pk)
+    return _address_out(address)
+
+
+@me_router.delete("/addresses/{address_id}", auth=_ANY_AUTH)
+def delete_my_address(request, address_id: int):
+    address = Address.objects.filter(pk=address_id, user=request.auth).first()
+    if address is None:
+        raise HttpError(404, "address not found")
+
+    try:
+        address.delete()
+    except ProtectedError:
+        raise HttpError(
+            409,
+            "address is referenced by an existing order; create a new address "
+            "instead of deleting this one",
+        ) from None
+
+    return HttpResponse(status=204)
+
+
+@me_router.post(
+    "/addresses/{address_id}/default",
+    auth=_ANY_AUTH,
+    response=AddressOut,
+)
+def set_default_address(request, address_id: int):
+    address = (
+        Address.objects
+        .filter(pk=address_id, user=request.auth)
+        .select_related("zone")
+        .first()
+    )
+    if address is None:
+        raise HttpError(404, "address not found")
+
+    with transaction.atomic():
+        Address.objects.filter(
+            user=request.auth, is_default=True
+        ).exclude(pk=address.pk).update(is_default=False)
+        if not address.is_default:
+            address.is_default = True
+            address.save(update_fields=["is_default", "updated_at"])
+
+    address = Address.objects.select_related("zone").get(pk=address.pk)
+    return _address_out(address)
+</file>
+
+<file path="apps/users/admin.py">
+from django.contrib import admin
+from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
+
+from .models import OTPCode, User
+
+
+@admin.register(User)
+class UserAdmin(BaseUserAdmin):
+    ordering = ("phone_number",)
+    list_display = (
+        "phone_number",
+        "handle",
+        "full_name",
+        "role",
+        "is_active",
+        "is_staff",
+    )
+    list_filter = ("role", "is_active", "is_staff")
+    search_fields = ("phone_number", "handle", "full_name", "email")
+    readonly_fields = ("last_login", "date_joined")
+    filter_horizontal = ("groups", "user_permissions")
+    fieldsets = (
+        (None, {"fields": ("phone_number", "password")}),
+        ("Profile", {"fields": ("handle", "full_name", "email")}),
+        ("Role & status", {"fields": ("role", "is_active", "is_staff", "is_superuser")}),
+        ("Permissions", {"fields": ("groups", "user_permissions")}),
+        ("Dates", {"fields": ("last_login", "date_joined")}),
+    )
+    add_fieldsets = (
+        (
+            None,
+            {
+                "classes": ("wide",),
+                "fields": (
+                    "phone_number",
+                    "full_name",
+                    "role",
+                    "password1",
+                    "password2",
+                ),
+            },
+        ),
+    )
+    actions = ["logout_everywhere"]
+
+    @admin.action(
+        description="Log out everywhere (invalidate all sessions)"
+    )
+    def logout_everywhere(self, request, queryset):
+        """Increment token_version for selected users.
+
+        Invalidates every existing JWT issued to those users. They must
+        log in again. Useful for account-takeover response and suspicious
+        activity cleanup.
+
+        The acting admin is excluded automatically to prevent accidental
+        self-logout during normal operation.
+        """
+        from django.db.models import F
+
+        queryset = queryset.exclude(pk=request.user.pk)
+        count = queryset.update(token_version=F("token_version") + 1)
+        self.message_user(
+            request,
+            f"Invalidated sessions for {count} user(s). "
+            f"They will need to log in again.",
+            level="warning",
+        )
+
+
+@admin.register(OTPCode)
+class OTPCodeAdmin(admin.ModelAdmin):
+    list_display = (
+        "phone_number",
+        "purpose",
+        "created_at",
+        "expires_at",
+        "consumed_at",
+        "attempts",
+    )
+    list_filter = ("purpose",)
+    search_fields = ("phone_number",)
+    readonly_fields = ("code_hash", "created_at")
+    ordering = ("-created_at",)
+    
+from .models import Address  # add to existing imports at the top
+
+
+@admin.register(Address)
+class AddressAdmin(admin.ModelAdmin):
+    list_display = (
+        "user",
+        "label",
+        "kind",
+        "zone",
+        "street",
+        "is_default",
+    )
+    list_filter = ("kind", "zone", "is_default")
+    search_fields = ("user__phone_number", "user__full_name", "street", "landmark")
+    readonly_fields = ("created_at", "updated_at")
+</file>
+
+<file path="apps/users/services/oauth.py">
+"""Google ID token verification.
+
+Verifies ID tokens issued by Google during the front-end OAuth flow.
+The front end (NextAuth / Google Sign-In JS) performs the full OAuth dance
+and sends us the resulting ID token. We verify the token against Google's
+public JWKS and extract the verified email.
+
+No sessions, no redirect URLs, no django-allauth.
+
+Requires ``settings.GOOGLE_OAUTH_CLIENT_ID``.
+"""
+from __future__ import annotations
+
+from django.conf import settings
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token as google_id_token
+
+from .exceptions import OAuthError
+
+
+def verify_google_id_token(token: str) -> dict:
+    """Verify a Google ID token. Return the payload (email, sub, name).
+
+    Raises ``OAuthError`` for any verification failure:
+    - missing/invalid token
+    - expired token
+    - audience mismatch (client_id doesn't match our app)
+    - signature failure (Google JWKS reject)
+
+    The returned dict is guaranteed to contain at least:
+    - ``sub``: Google's stable user identifier
+    - ``email``: verified email
+    - ``email_verified``: True
+    """
+    if not token or not token.strip():
+        raise OAuthError("missing ID token")
+
+    client_id = getattr(settings, "GOOGLE_OAUTH_CLIENT_ID", "").strip()
+    if not client_id:
+        raise OAuthError(
+            "GOOGLE_OAUTH_CLIENT_ID is not configured — OAuth is disabled"
+        )
+
+    try:
+        payload = google_id_token.verify_oauth2_token(
+            token,
+            google_requests.Request(),
+            audience=client_id,
+        )
+    except ValueError as exc:
+        # google-auth raises ValueError for all verification failures:
+        # expired, wrong audience, bad signature, malformed token.
+        raise OAuthError(f"ID token rejected: {exc}") from exc
+
+    if not payload.get("email_verified"):
+        raise OAuthError(
+            "Google account email is not verified — sign in with a "
+            "verified Google account or use phone signup"
+        )
+
+    email = payload.get("email", "").strip().lower()
+    if not email:
+        raise OAuthError("ID token missing email claim")
+
+    return {
+        "sub": payload.get("sub", ""),
+        "email": email,
+        "email_verified": True,
+        "full_name": payload.get("name", "") or "",
+    }
+</file>
+
+<file path="apps/users/migrations/0001_initial.py">
+# Generated by Django 5.1.15 on 2026-12-01 18:50
+
+import apps.users.managers
+import django.core.validators
+import django.utils.timezone
+from django.db import migrations, models
+
+
+class Migration(migrations.Migration):
+
+    initial = True
+
+    dependencies = [
+        ('auth', '0012_alter_user_first_name_max_length'),
+    ]
+
+    operations = [
+        migrations.CreateModel(
+            name='User',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('password', models.CharField(max_length=128, verbose_name='password')),
+                ('last_login', models.DateTimeField(blank=True, null=True, verbose_name='last login')),
+                ('is_superuser', models.BooleanField(default=False, help_text='Designates that this user has all permissions without explicitly assigning them.', verbose_name='superuser status')),
+                ('phone_number', models.CharField(max_length=20, unique=True, validators=[django.core.validators.RegexValidator('^\\+[1-9]\\d{9,14}$', 'Phone number must be in E.164 format, e.g. +2348012345678')])),
+                ('handle', models.CharField(blank=True, max_length=30, null=True, unique=True)),
+                ('full_name', models.CharField(blank=True, default='', max_length=120)),
+                ('email', models.EmailField(blank=True, default='', max_length=254)),
+                ('role', models.CharField(choices=[('customer', 'Customer'), ('kitchen', 'Kitchen'), ('manager', 'Manager'), ('owner', 'Owner')], db_index=True, default='customer', max_length=16)),
+                ('is_active', models.BooleanField(default=True)),
+                ('is_staff', models.BooleanField(default=False)),
+                ('date_joined', models.DateTimeField(default=django.utils.timezone.now)),
+                ('groups', models.ManyToManyField(blank=True, help_text='The groups this user belongs to. A user will get all permissions granted to each of their groups.', related_name='user_set', related_query_name='user', to='auth.group', verbose_name='groups')),
+                ('user_permissions', models.ManyToManyField(blank=True, help_text='Specific permissions for this user.', related_name='user_set', related_query_name='user', to='auth.permission', verbose_name='user permissions')),
+            ],
+            options={
+                'verbose_name': 'user',
+                'verbose_name_plural': 'users',
+            },
+            managers=[
+                ('objects', apps.users.managers.UserManager()),
+            ],
+        ),
+        migrations.CreateModel(
+            name='OTPCode',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('phone_number', models.CharField(max_length=20, validators=[django.core.validators.RegexValidator('^\\+[1-9]\\d{9,14}$', 'Phone number must be in E.164 format, e.g. +2348012345678')])),
+                ('code_hash', models.CharField(max_length=128)),
+                ('purpose', models.CharField(choices=[('login', 'Login'), ('verify_phone', 'Verify phone')], default='login', max_length=20)),
+                ('expires_at', models.DateTimeField(db_index=True)),
+                ('consumed_at', models.DateTimeField(blank=True, null=True)),
+                ('attempts', models.PositiveSmallIntegerField(default=0)),
+                ('created_at', models.DateTimeField(default=django.utils.timezone.now)),
+            ],
+            options={
+                'ordering': ['-created_at'],
+                'indexes': [models.Index(fields=['phone_number', 'purpose', 'created_at'], name='otp_phone_purpose_idx')],
+            },
+        ),
+    ]
+</file>
+
+<file path="apps/core/services/rate_limit.py">
+"""Fixed-window rate limiting.
+
+Usage from an endpoint:
+
+    from apps.core.services.rate_limit import enforce_rate_limit
+    enforce_rate_limit(
+        f"login:{identifier}",
+        window_seconds=15 * 60,
+        max_attempts=5,
+    )
+
+Raises ``HttpError(429)`` when the limit is exceeded — Ninja returns
+``{"detail": "too many requests..."}`` and the front end can distinguish
+"try again later" from validation errors.
+
+Design notes:
+
+- **Fixed windows**, not sliding. Cheaper, simpler, good enough. A burst
+  at a window boundary can allow up to 2× max in a short span; acceptable.
+- **Atomic increment** via a DB transaction. Concurrent attempts in the
+  same window cannot under-count.
+- **Key convention:** ``<action>:<identifier>``. Examples:
+  - ``login:+2348012345678`` (per-phone)
+  - ``login:user@x.com`` (per-email)
+  - ``topup:user:42``
+  - ``order:user:42``
+  - ``address-create:user:42``
+- **Do not call from inside a long-running transaction.** The bucket write
+  acquires a row lock; if the surrounding transaction runs for seconds,
+  other attempts on the same key will queue. In practice the enclosing
+  transaction should be the endpoint's own short-lived one.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone as dt_timezone
+
+from django.db import IntegrityError, transaction
+from django.utils import timezone
+from ninja.errors import HttpError
+
+from apps.core.models import RateLimitBucket
+
+
+def _floor_to_window(now: datetime, window_seconds: int) -> datetime:
+    """Return the aligned start of ``now``'s window.
+
+    E.g., with ``window_seconds=900`` (15 min) and now=14:37:22:
+    floor to 14:30:00.
+    """
+    epoch = int(now.timestamp())
+    floored_epoch = (epoch // window_seconds) * window_seconds
+    return datetime.fromtimestamp(floored_epoch, tz=dt_timezone.utc)
+
+
+def enforce_rate_limit(
+    key: str,
+    *,
+    window_seconds: int,
+    max_attempts: int,
+    now: datetime | None = None,
+) -> None:
+    """Increment the counter for ``key`` in the current window.
+
+    Raises ``HttpError(429)`` if the count would exceed ``max_attempts``.
+
+    The increment is atomic — concurrent calls under the same key in the
+    same window serialize via ``select_for_update``. The first call in a
+    fresh window creates the bucket; subsequent calls find it and update
+    the count.
+
+    On any internal error other than the rate limit itself, **the caller
+    is allowed through**. Rate limiting must never break the API if the
+    DB is flaky — the fallback is "fail open, log loudly."
+    """
+    now = now or timezone.now()
+    window_start = _floor_to_window(now, window_seconds)
+
+    try:
+        _enforce_atomic(key, window_start, window_seconds, max_attempts)
+    except HttpError:
+        # Rate limit exceeded — propagate as 429.
+        raise
+    except Exception as exc:
+        # DB error, integrity race we can't recover from, etc.
+        # Fail open and log — the request proceeds.
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "Rate limit check failed for key=%s: %s — failing open",
+            key, exc,
+        )
+
+
+def _enforce_atomic(
+    key: str,
+    window_start: datetime,
+    window_seconds: int,
+    max_attempts: int,
+) -> None:
+    with transaction.atomic():
+        try:
+            bucket = (
+                RateLimitBucket.objects
+                .select_for_update()
+                .get(key=key, window_start=window_start)
+            )
+        except RateLimitBucket.DoesNotExist:
+            try:
+                RateLimitBucket.objects.create(
+                    key=key,
+                    window_start=window_start,
+                    window_seconds=window_seconds,
+                    count=1,
+                )
+                return  # first attempt in window: allowed
+            except IntegrityError:
+                # Concurrent create — another request won the race.
+                # Retry the lock-and-increment path.
+                bucket = (
+                    RateLimitBucket.objects
+                    .select_for_update()
+                    .get(key=key, window_start=window_start)
+                )
+
+        if bucket.count >= max_attempts:
+            raise HttpError(
+                429,
+                f"too many attempts — try again in "
+                f"{window_seconds // 60} minutes",
+            )
+
+        bucket.count += 1
+        bucket.save(update_fields=["count", "updated_at"])
+        
+def cleanup_rate_limit_buckets(older_than_hours: int = 24) -> int:
+    """Delete rate-limit buckets whose window ended more than N hours ago.
+
+    Buckets are tiny (~100 bytes) but accumulate: thousands per day on
+    an active deployment. A daily sweep keeps the table small enough
+    that even without indexes the query planner doesn't break a sweat.
+
+    Returns the number of rows deleted.
+    """
+    from datetime import timedelta
+
+    from apps.core.models import RateLimitBucket
+
+    cutoff = timezone.now() - timedelta(hours=older_than_hours)
+    # A bucket is safe to delete once its window is fully past.
+    # window_start + window_seconds + buffer < cutoff
+    # Rather than computing window_end inline, delete by window_start +
+    # a 2× window_seconds margin per row's stored duration.
+    # Simpler: use window_start only, with a generous cutoff (24h) that
+    # covers every window we use (max is 15 min = 0.25h).
+    deleted, _ = RateLimitBucket.objects.filter(
+        window_start__lt=cutoff
+    ).delete()
+    return deleted
+</file>
+
